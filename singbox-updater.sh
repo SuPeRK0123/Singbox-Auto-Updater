@@ -13,6 +13,7 @@ LOCK_PATH="${LOCK_PATH:-${LOCK_FILE:-/tmp/singbox-updater.lock}}"
 VERIFY_SECONDS="${VERIFY_SECONDS:-5}"
 LOG_LINES="${LOG_LINES:-80}"
 PACKAGE_OS="${PACKAGE_OS:-auto}"
+DISTRO="${DISTRO:-auto}"
 PACKAGE_ARCH="${PACKAGE_ARCH:-}"
 ROLLBACK_EXIT_CODE="${ROLLBACK_EXIT_CODE:-20}"
 PID_NAME="${PID_NAME:-sing-box}"
@@ -85,7 +86,7 @@ Options:
 
 Optional overrides:
   PACKAGE_MANAGER=deb|apk
-  SERVICE_MANAGER=systemd|initd
+  SERVICE_MANAGER=systemd|initd|openrc
   PACKAGE_ARCH=aarch64_cortex-a53
   VERIFY_SECONDS=30
 USAGE
@@ -265,6 +266,22 @@ require_command() {
 }
 
 detect_runtime() {
+  if [ "$DISTRO" = "auto" ]; then
+    if [ -r /etc/os-release ]; then
+      DISTRO_ID=""
+      # shellcheck disable=SC1091
+      . /etc/os-release
+      DISTRO_ID="${ID:-}"
+    else
+      DISTRO_ID=""
+    fi
+    case "$DISTRO_ID" in
+      alpine) DISTRO="alpine" ;;
+      openwrt) DISTRO="openwrt" ;;
+      *) DISTRO="linux" ;;
+    esac
+  fi
+
   if [ "$PACKAGE_MANAGER" = "auto" ]; then
     if command -v dpkg-query >/dev/null 2>&1; then
       PACKAGE_MANAGER="deb"
@@ -286,15 +303,17 @@ detect_runtime() {
   if [ "$SERVICE_MANAGER" = "auto" ]; then
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
       SERVICE_MANAGER="systemd"
-    elif [ -x "$INIT_SCRIPT" ] || [ -d /etc/init.d ]; then
+    elif [ "$DISTRO" = "alpine" ] && command -v rc-service >/dev/null 2>&1; then
+      SERVICE_MANAGER="openrc"
+    elif [ "$DISTRO" = "openwrt" ] && { [ -x "$INIT_SCRIPT" ] || [ -d /etc/init.d ]; }; then
       SERVICE_MANAGER="initd"
     else
-      die "failed to detect service manager; set SERVICE_MANAGER=systemd or initd"
+      die "failed to detect service manager; set SERVICE_MANAGER=systemd, initd, or openrc"
     fi
   fi
 
   case "$SERVICE_MANAGER" in
-    systemd|initd)
+    systemd|initd|openrc)
       ;;
     *)
       die "unsupported SERVICE_MANAGER: $SERVICE_MANAGER"
@@ -302,13 +321,13 @@ detect_runtime() {
   esac
 
   if [ "$PACKAGE_OS" = "auto" ]; then
-    case "$PACKAGE_MANAGER" in
-      deb) PACKAGE_OS="linux" ;;
-      apk) PACKAGE_OS="openwrt" ;;
+    case "$DISTRO" in
+      openwrt) PACKAGE_OS="openwrt" ;;
+      *) PACKAGE_OS="linux" ;;
     esac
   fi
 
-  log "runtime: package_manager=$PACKAGE_MANAGER service_manager=$SERVICE_MANAGER package_os=$PACKAGE_OS"
+  log "runtime: distro=$DISTRO package_manager=$PACKAGE_MANAGER service_manager=$SERVICE_MANAGER package_os=$PACKAGE_OS"
 }
 
 curl_api() {
@@ -346,7 +365,7 @@ detect_arch() {
       ARCH="$(dpkg --print-architecture)"
       ;;
     apk)
-      if [ -r /etc/openwrt_release ]; then
+      if [ "$DISTRO" = "openwrt" ] && [ -r /etc/openwrt_release ]; then
         # shellcheck disable=SC1091
         . /etc/openwrt_release
         ARCH="${DISTRIB_ARCH:-}"
@@ -693,6 +712,17 @@ show_menu_status() {
     else
       startup_state="未启用"
     fi
+  elif [ "$SERVICE_MANAGER" = "openrc" ]; then
+    if rc-service "$SERVICE_NAME" status >/dev/null 2>&1; then
+      service_state="运行中"
+    else
+      service_state="未运行"
+    fi
+    if rc-update show default 2>/dev/null | awk -v svc="$SERVICE_NAME" '$1 == svc { found=1 } END { exit(found ? 0 : 1) }'; then
+      startup_state="已启用"
+    else
+      startup_state="未启用"
+    fi
   fi
 
   printf '\n%b当前版本：%b %b%s%b\n' "$COLOR_DIM" "$COLOR_RESET" "$COLOR_BLUE" "$menu_version" "$COLOR_RESET"
@@ -834,6 +864,9 @@ is_service_active() {
       pids="$(service_pids)"
       [ -n "$pids" ]
       ;;
+    openrc)
+      rc-service "$SERVICE_NAME" status >/dev/null 2>&1
+      ;;
   esac
 }
 
@@ -904,7 +937,7 @@ wait_for_service_active() {
 
   case "$SERVICE_MANAGER" in
     systemd) wait_for_systemd_service_active "$baseline_restarts" ;;
-    initd) wait_for_initd_service_active ;;
+    initd|openrc) wait_for_initd_service_active ;;
   esac
 }
 
@@ -920,6 +953,25 @@ log_recent_service_logs() {
         logread | grep -i "$SERVICE_NAME" | tail -n "$LOG_LINES" || true
       else
         log "logread is unavailable; skip recent service logs"
+      fi
+      ;;
+    openrc)
+      if [ "$INSTALL_ONLY" != "1" ]; then
+        require_command rc-service
+        require_command rc-update
+        [ -x "/etc/init.d/$SERVICE_NAME" ] || die "OpenRC service script is missing: /etc/init.d/$SERVICE_NAME"
+      fi
+      ;;
+    openrc)
+      if [ "$INSTALL_ONLY" != "1" ]; then
+        require_command rc-service
+        require_command rc-update
+      fi
+      ;;
+    openrc)
+      log "OpenRC service logs are managed by the system logger"
+      if command -v logread >/dev/null 2>&1; then
+        logread | grep -i "$SERVICE_NAME" | tail -n "$LOG_LINES" || true
       fi
       ;;
   esac
@@ -942,6 +994,9 @@ restart_service() {
       ;;
     initd)
       "$INIT_SCRIPT" restart
+      ;;
+    openrc)
+      rc-service "$SERVICE_NAME" restart
       ;;
   esac
 }
@@ -977,6 +1032,7 @@ install_new_instance() {
   case "$SERVICE_MANAGER" in
     systemd) log "next step: systemctl enable --now $SERVICE_NAME" ;;
     initd) log "next step: $INIT_SCRIPT enable && $INIT_SCRIPT start" ;;
+    openrc) log "next step: rc-update add $SERVICE_NAME default && rc-service $SERVICE_NAME start" ;;
   esac
 }
 
@@ -1196,6 +1252,11 @@ main() {
       if [ "$INSTALL_ONLY" != "1" ]; then
         require_command systemctl
         require_command journalctl
+      fi
+      ;;
+    openrc)
+      if [ "$INSTALL_ONLY" != "1" ]; then
+        [ -x "/etc/init.d/$SERVICE_NAME" ] || die "OpenRC service script is missing: /etc/init.d/$SERVICE_NAME"
       fi
       ;;
     initd)
