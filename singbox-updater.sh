@@ -578,7 +578,7 @@ verify_apk() {
   fi
 
   case "$apk_path" in
-    *.apk)
+    *.apk|*.apk.tmp.*)
       ;;
     *)
       log "ERROR: unexpected APK package suffix: $apk_path"
